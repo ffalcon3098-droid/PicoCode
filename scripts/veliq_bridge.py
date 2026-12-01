@@ -113,6 +113,7 @@ class VeliqBridge:
         *,
         tool_name: str = "run_command",
         timeout_secs: int = 90,
+        approval_id: str | None = None,
     ) -> bool | None:
         """
         Surface an inline [Allow / Deny] ribbon directly on VELIQ Dock & LAN Companion.
@@ -122,6 +123,8 @@ class VeliqBridge:
             return None
         with self._lock:
             ws = self.workspace_path
+            sid = self.session_id
+            prov = self.provider
             pp = self.pipe_path
         req = {
             "op": "request_approval",
@@ -130,6 +133,9 @@ class VeliqBridge:
             "workspace_path": ws or None,
             "tool_name": tool_name,
             "timeout_secs": max(5, min(300, int(timeout_secs))),
+            "provider": prov,
+            "session_id": sid,
+            "approval_id": approval_id,
         }
         resp = _pipe_exchange(req, timeout_s=float(timeout_secs) + 2.0, pipe_path=pp)
         if not resp or not isinstance(resp, dict):
@@ -141,6 +147,21 @@ class VeliqBridge:
         if behavior == "deny":
             return False
         return None
+
+    def cancel_approval(self, approval_id: str | None = None, *, reason: str = "resolved_locally") -> None:
+        """Immediately dismiss a pending approval ribbon on VELIQ Dock."""
+        if not self._enabled:
+            return
+        with self._lock:
+            sid = self.session_id
+            pp = self.pipe_path
+        req = {
+            "op": "cancel_approval",
+            "approval_id": approval_id,
+            "session_id": None if approval_id else sid,
+            "reason": reason,
+        }
+        threading.Thread(target=_pipe_exchange, args=(req,), kwargs={"timeout_s": 0.6, "pipe_path": pp}, daemon=True).start()
 
     def list_tasks(self) -> list[dict[str, Any]]:
         if not self._enabled:
