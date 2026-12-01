@@ -85,6 +85,9 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/plan", "Toggle read-only Plan & Review Mode"),
     ("/diff", "Show working-tree Git diff summary"),
     ("/undo", "Revert all file edits from the last turn"),
+    ("/sessions", "List saved JSONL chat sessions for this workspace"),
+    ("/resume", "Resume last or specific saved session (/resume [id])"),
+    ("/compact", "Compact older tool outputs to free context tokens"),
     ("/status", "Show active model, project, trust, context, and Git status"),
     ("/yes", "Toggle auto-approval for safe shell commands"),
     ("/clear", "Reset chat history and clear screen"),
@@ -141,10 +144,30 @@ if HAS_PT:
             get_projects_fn: Callable[[], list[dict[str, Any]]] | None = None,
             get_pinned_fn: Callable[[], list[str]] | None = None,
         ) -> None:
-            self._get_files = get_files_fn
-            self._get_models = get_models_fn or (lambda: [])
-            self._get_projects = get_projects_fn or (lambda: [])
+            self._get_files_raw = get_files_fn
+            self._get_models_raw = get_models_fn or (lambda: [])
+            self._get_projects_raw = get_projects_fn or (lambda: [])
             self._get_pinned = get_pinned_fn or (lambda: [])
+            self._cache: dict[str, tuple[float, Any]] = {}
+
+        def _cached(self, key: str, fn: Callable[[], Any], ttl: float = 2.5) -> Any:
+            import time as _t
+            now = _t.monotonic()
+            hit = self._cache.get(key)
+            if hit is not None and (now - hit[0]) < ttl:
+                return hit[1]
+            val = fn()
+            self._cache[key] = (now, val)
+            return val
+
+        def _get_files(self) -> list[str]:
+            return self._cached("files", self._get_files_raw, ttl=2.5)
+
+        def _get_models(self) -> list[dict[str, Any]]:
+            return self._cached("models", self._get_models_raw, ttl=4.0)
+
+        def _get_projects(self) -> list[dict[str, Any]]:
+            return self._cached("projects", self._get_projects_raw, ttl=4.0)
 
         def get_completions(self, document, complete_event):
             text = document.text_before_cursor
@@ -302,7 +325,7 @@ class TerminalUI:
         if auto_approve:
             mode_str += "  [bold #38bdf8]⚡ --yes[/]"
         trust_tag = "[#22c55e]🔒 Trusted[/]" if trusted else "[#f59e0b]⚠ Read-Only[/]"
-        git_str = f"[#a78bfa]⎇ {git_branch}[/]" if git_branch else "[#64748b]no git[/]"
+        git_str = f"[#a78bfa]⎇ {rich_escape(git_branch)}[/]" if git_branch else "[#64748b]no git[/]"
         if git_branch:
             git_str += f"  [#f59e0b]({git_changes} changed)[/]" if git_changes else "  [#22c55e](clean)[/]"
 
@@ -514,7 +537,7 @@ class TerminalUI:
                     tags.append("[#f59e0b]○ New[/]")
                 if p.get("is_git"):
                     tags.append("[#a78bfa]⎇ git[/]")
-                tbl.add_row(str(idx), p["name"], " ".join(tags), p["path"])
+                tbl.add_row(str(idx), rich_escape(p["name"]), " ".join(tags), rich_escape(p["path"]))
             self.console.print()
             self.console.print(
                 Panel(
@@ -559,9 +582,9 @@ class TerminalUI:
         for rel, sz in files[:45]:
             sz_str = f"{sz / 1024:.1f} KB" if sz >= 1024 else f"{sz} B"
             pin = "[bold #38bdf8]📎 Pinned[/]" if rel in pinned else "[#475569]—[/]"
-            tbl.add_row(rel, sz_str, pin)
+            tbl.add_row(rich_escape(rel), sz_str, pin)
         extra = f" · first 45/{len(files)} files" if len(files) > 45 else f" · {len(files)} files"
-        sub_lbl = f" ({subdir})" if subdir else ""
+        sub_lbl = f" ({rich_escape(subdir)})" if subdir else ""
         self.console.print(
             Panel(
                 tbl,

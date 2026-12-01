@@ -47,8 +47,9 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from tui import TerminalUI, init_windows_console  # noqa: E402
+from veliq_bridge import VeliqBridge  # noqa: E402
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 IGNORE_DIRS = {
     ".git", "__pycache__", "node_modules", ".venv", "venv",
@@ -63,20 +64,113 @@ TEXT_EXTS = {
 CODE_EXTS = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".rs", ".go"}
 
 _DANGEROUS_PATTERNS = [
-    re.compile(r"\brm\s+[^\n]*(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\b[^\n]*-f\b|-f\b[^\n]*-r\b)", re.I | re.S),
-    re.compile(r"\b(remove-item|ri|del|erase|rmdir|rd)\b[^\n]*(-rec\w*[^\n]*-fo\w*|-fo\w*[^\n]*-rec\w*|-r\b[^\n]*-fo\w*|/[sqf]\s*[^\n]*/[sqf])", re.I | re.S),
+    re.compile(r"\brm\s+[^\n]*(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\b[^\n]*-f\b|-f\b[^\n]*-r\b|-rf\b|-r\s+[/~.])", re.I | re.S),
+    re.compile(r"\b(remove-item|ri|del|erase|rmdir|rd)\b[^\n]*(-rec\w*|-fo\w*|/[sqf]\b)", re.I | re.S),
     re.compile(r"\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|push\s+[^\n]*(--force|-f\b)|checkout\s+--\s+\.|restore\s+\.)", re.I | re.S),
     re.compile(r"\b(invoke-expression|iex)\b|\|\s*(sh|bash|powershell|pwsh)\b|-(enc|encodedcommand)\b", re.I | re.S),
     re.compile(r"\[(?:system\.)?io\.(?:directory|file)\]::delete\b|\bshutil\.rmtree\b|\bfs\.rmSync\b", re.I | re.S),
     re.compile(r"\b(format-volume|format\s+[a-z]:|diskpart|shutdown|stop-computer|reg\s+delete)\b", re.I | re.S),
 ]
 
+_SECRET_ENV_PATTERNS = (
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GITHUB_TOKEN", "GH_TOKEN",
+    "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "TAURI_SIGNING_PRIVATE_KEY",
+    "CLOUDFLARE_API_TOKEN", "STRIPE_SECRET_KEY", "NPM_TOKEN",
+)
+
+
+def _deobfuscate_shell_cmd(cmd: str) -> str:
+    """Strip PowerShell backtick escapes (e.g. r`m, i`ex) and collapse whitespace before safety checks."""
+    return re.sub(r"`([A-Za-z0-9_\-])", r"\1", cmd or "")
+
 
 def is_dangerous_command(cmd: str) -> str | None:
+    cleaned = _deobfuscate_shell_cmd(cmd)
     for pat in _DANGEROUS_PATTERNS:
-        if pat.search(cmd or ""):
+        if pat.search(cleaned):
             return f"Blocked destructive command matching `{pat.pattern[:48]}`."
     return None
+
+
+def _scrubbed_shell_env(ws_root: pathlib.Path) -> dict[str, str]:
+    env = {
+        k: v for k, v in os.environ.items()
+        if k.upper() not in _SECRET_ENV_PATTERNS and not k.upper().endswith("_SECRET_KEY")
+    }
+    env["PYTHONPATH"] = str(ws_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def _apply_fuzzy_edit(old_text: str, target: str, replacement: str) -> tuple[str | None, str]:
+    """
+    3-tier tolerant edit matcher designed for local 7B-30B coding models:
+      1) Exact unique literal substring match
+      2) Trailing-whitespace normalized unique line-block match
+      3) Indentation-tolerant unique stripped-line block match (preserving original base indent)
+    Returns (new_text_or_None, mode_or_error).
+    """
+    if not target:
+        return None, "Empty target text."
+    # Tier 1: Exact substring
+    occ = old_text.count(target)
+    if occ == 1:
+        return old_text.replace(target, replacement, 1), "exact"
+    if occ > 1:
+        return None, f"Ambiguous edit — target appears {occ} times. Include surrounding lines."
+
+    old_lines = old_text.split("\n")
+    tgt_lines = target.split("\n")
+    rep_lines = replacement.split("\n")
+    n_t = len(tgt_lines)
+    if n_t == 0 or n_t > len(old_lines):
+        return None, "Target text not found. Read the file first."
+
+    # Tier 2: Trailing-whitespace normalized line block
+    tgt_rstrip = [ln.rstrip() for ln in tgt_lines]
+    hits_t2: list[int] = []
+    for i in range(len(old_lines) - n_t + 1):
+        if [ln.rstrip() for ln in old_lines[i:i + n_t]] == tgt_rstrip:
+            hits_t2.append(i)
+    if len(hits_t2) == 1:
+        i = hits_t2[0]
+        return "\n".join(old_lines[:i] + rep_lines + old_lines[i + n_t:]), "rstrip"
+    if len(hits_t2) > 1:
+        return None, f"Ambiguous edit — normalized block appears {len(hits_t2)} times. Include more context."
+
+    # Tier 3: Strip-normalized line block (re-indents replacement by indent delta)
+    tgt_strip = [ln.strip() for ln in tgt_lines]
+    if any(tgt_strip):
+        hits_t3: list[int] = []
+        for i in range(len(old_lines) - n_t + 1):
+            if [ln.strip() for ln in old_lines[i:i + n_t]] == tgt_strip:
+                hits_t3.append(i)
+        if len(hits_t3) == 1:
+            i = hits_t3[0]
+            # Compute indentation shift from first non-empty matched line
+            orig_indent = ""
+            tgt_indent = ""
+            for o_ln, t_ln in zip(old_lines[i:i + n_t], tgt_lines):
+                if t_ln.strip():
+                    orig_indent = o_ln[:len(o_ln) - len(o_ln.lstrip(" \t"))]
+                    tgt_indent = t_ln[:len(t_ln) - len(t_ln.lstrip(" \t"))]
+                    break
+            adjusted: list[str] = []
+            for r_ln in rep_lines:
+                if not r_ln.strip():
+                    adjusted.append("")
+                elif tgt_indent and r_ln.startswith(tgt_indent):
+                    adjusted.append(orig_indent + r_ln[len(tgt_indent):])
+                elif not tgt_indent and orig_indent:
+                    adjusted.append(orig_indent + r_ln)
+                else:
+                    adjusted.append(r_ln)
+            return "\n".join(old_lines[:i] + adjusted + old_lines[i + n_t:]), "indent"
+        if len(hits_t3) > 1:
+            return None, f"Ambiguous edit — stripped block appears {len(hits_t3)} times. Include surrounding lines."
+
+    return None, "Target text not found. Read the file first."
 
 
 def check_syntax_quick(rel_path: str, content: str) -> list[str]:
@@ -239,8 +333,11 @@ class AgentWorkspace:
             raise PermissionError(f"Access outside workspace blocked: {rel_path}") from exc
         return target
 
-    def walk_files(self, max_depth: int = 4, max_items: int = 350) -> list[tuple[str, int]]:
+    def walk_files(self, max_depth: int = 4, max_items: int = 350, subdir: str = "") -> list[tuple[str, int]]:
         out: list[tuple[str, int]] = []
+        start_dir = self.safe_path(subdir) if (subdir or "").strip() else self.root
+        if not start_dir.is_dir():
+            return out
 
         def _walk(cur: pathlib.Path, depth: int) -> None:
             if depth > max_depth or len(out) >= max_items:
@@ -265,7 +362,7 @@ class AgentWorkspace:
                         sz = 0
                     out.append((e.relative_to(self.root).as_posix(), sz))
 
-        _walk(self.root, 0)
+        _walk(start_dir, 0)
         return out
 
     def write_with_undo(self, rel_path: str, content: str) -> dict[str, Any]:
@@ -278,8 +375,19 @@ class AgentWorkspace:
         old_text = orig_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n") if existed else ""
         norm_new = content.replace("\r\n", "\n")
         p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("w", encoding="utf-8", newline=orig_eol) as fh:
-            fh.write(norm_new)
+        # Atomic write via sibling temp file + os.replace so Ctrl+C mid-write never corrupts files
+        tmp_path = p.parent / f".{p.name}.{uuid.uuid4().hex[:8]}.picocode.tmp"
+        try:
+            with tmp_path.open("w", encoding="utf-8", newline=orig_eol) as fh:
+                fh.write(norm_new)
+            os.replace(tmp_path, p)
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
         rel = p.relative_to(self.root).as_posix()
         uid = uuid.uuid4().hex[:10]
         self._undo_store[uid] = {
@@ -450,9 +558,9 @@ def get_git_summary(ws: AgentWorkspace) -> tuple[str, int]:
     lines = out.splitlines()
     branch = ""
     if lines and lines[0].startswith("## "):
-        m = re.match(r"^## (?:No commits yet on )?([^\s.]+)", lines[0])
+        m = re.match(r"^## (?:No commits yet on )?(.+?)(?:\.\.\.|$)", lines[0])
         if m:
-            branch = m.group(1)
+            branch = m.group(1).strip()
     changes = sum(1 for ln in lines[1:] if ln.strip())
     return branch, changes
 
@@ -533,14 +641,19 @@ def execute_cli_tool(
             s = max(1, int(args.get("start_line") or 1))
             e = min(len(all_lines), int(args.get("end_line") or (s + default_win)))
             numbered = [f"{i}: {all_lines[i - 1]}" for i in range(s, e + 1)]
-            return f"File: {p.relative_to(ws.root).as_posix()} (lines {s}-{e} of {len(all_lines)})\n" + "\n".join(numbered)[:max_chars], None
+            joined = "\n".join(numbered)
+            truncated = len(joined) > max_chars
+            body = joined[:max_chars].rstrip()
+            footer = f"\n... [truncated at {max_chars} chars; call read_file with a smaller line range]" if truncated else ""
+            return f"File: {p.relative_to(ws.root).as_posix()} (lines {s}-{e} of {len(all_lines)})\n{body}{footer}", None
 
         if name == "search_code":
             q = str(args.get("query") or "").strip().lower()
             if not q:
                 return "ERROR: Empty query.", None
+            sub = str(args.get("subdir") or "").strip().replace("\\", "/").strip("/")
             hits: list[str] = []
-            for rel, sz in ws.walk_files():
+            for rel, sz in ws.walk_files(max_depth=6, max_items=800, subdir=sub):
                 if sz > 512 * 1024 or pathlib.Path(rel).suffix.lower() not in TEXT_EXTS:
                     continue
                 try:
@@ -560,10 +673,8 @@ def execute_cli_tool(
             limit = max(1, min(50, int(args.get("max_files") or 25)))
             blocks: list[str] = []
             total = 0
-            for rel, sz in ws.walk_files():
+            for rel, sz in ws.walk_files(max_depth=5, max_items=600, subdir=sub):
                 if sz > 200_000 or pathlib.Path(rel).suffix.lower() not in CODE_EXTS:
-                    continue
-                if sub and not (rel == sub or rel.startswith(sub + "/")):
                     continue
                 try:
                     txt = (ws.root / rel).read_text(encoding="utf-8", errors="replace")
@@ -596,24 +707,24 @@ def execute_cli_tool(
 
         if name == "edit_file":
             rel = str(args.get("path") or "")
-            target = str(args.get("target") or "").replace("\r\n", "\n")
-            replacement = str(args.get("replacement") or "").replace("\r\n", "\n")
+            raw_target = args.get("target") if "target" in args else (args.get("old_text") if "old_text" in args else args.get("old_string"))
+            raw_repl = args.get("replacement") if "replacement" in args else (args.get("new_text") if "new_text" in args else args.get("new_string"))
+            target = str(raw_target or "").replace("\r\n", "\n")
+            replacement = str(raw_repl or "").replace("\r\n", "\n")
             p = ws.safe_path(rel)
             if not p.is_file():
                 return f"ERROR: File not found: {rel}", None
             old = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
-            if not target or target not in old:
-                return f"ERROR: Target text not found in {rel}. Read the file first.", None
-            occ = old.count(target)
-            if occ > 1:
-                return f"ERROR: Ambiguous edit — target appears {occ} times in {rel}. Include surrounding lines.", None
-            new = old.replace(target, replacement, 1)
+            new, match_info = _apply_fuzzy_edit(old, target, replacement)
+            if new is None:
+                return f"ERROR: {match_info} ({rel})", None
             res = ws.write_with_undo(rel, new)
             syn = check_syntax_quick(res["path"], new)
             if syn:
                 res["syntax_error"] = "; ".join(syn)
             syn_txt = ("\n[SYNTAX ERROR] " + "; ".join(syn) + "\nFix immediately.") if syn else ""
-            return f"OK: Edited {res['path']} (+{res['added']}/-{res['removed']}).{syn_txt}", res
+            match_tag = f" [{match_info}]" if match_info != "exact" else ""
+            return f"OK: Edited {res['path']}{match_tag} (+{res['added']}/-{res['removed']}).{syn_txt}", res
 
         if name == "write_file":
             rel = str(args.get("path") or "")
@@ -641,28 +752,38 @@ def execute_cli_tool(
                     approved = ans in ("y", "yes", "e", "evet")
                 if not approved:
                     return "ERROR: User declined running this command.", None
-            env = os.environ.copy()
-            env["PYTHONPATH"] = str(ws.root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
-            env["PYTHONIOENCODING"] = "utf-8"
+            env = _scrubbed_shell_env(ws.root)
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             if os.name == "nt":
                 ps_cmd = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmd
                 shell_cmd = ["powershell", "-NoProfile", "-Command", ps_cmd]
             else:
                 shell_cmd = ["sh", "-lc", cmd]
-            proc = subprocess.Popen(
-                shell_cmd, cwd=str(ws.root), env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace", creationflags=flags,
-            )
+            popen_kw: dict[str, Any] = {
+                "cwd": str(ws.root),
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+            }
+            if os.name == "nt":
+                popen_kw["creationflags"] = flags
+            else:
+                popen_kw["start_new_session"] = True
+            proc = subprocess.Popen(shell_cmd, **popen_kw)
             try:
                 out, _ = proc.communicate(timeout=45)
             except subprocess.TimeoutExpired:
                 if os.name == "nt":
                     subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, creationflags=flags)
                 else:
-                    proc.kill()
+                    try:
+                        os.killpg(os.getpgid(proc.pid), 9)
+                    except Exception:
+                        proc.kill()
                 return "ERROR: Command timed out after 45s (process tree terminated).", None
             return f"exit_code={proc.returncode}\n{(out or '').strip()[:5000]}", None
 
@@ -681,48 +802,266 @@ def compact_messages(
     """
     Hysteresis/epoch KV-cache-friendly compaction:
     NEVER mutates older messages while below `high_water_ratio * ctx_limit` (preserving 100% KV prefix hits!).
-    Only when crossing the high-water mark, batch-compacts older tool outputs once.
+    When crossing the high-water mark, compacts BOTH old tool outputs AND oversized old assistant tool_calls
+    (e.g. multi-KB write_file payloads) so long coding sessions never hit context overflow prematurely.
     """
     if estimate_tokens(conv) < int(ctx_limit * high_water_ratio):
         return conv
     tool_idxs = [i for i, m in enumerate(conv) if m.get("role") == "tool"]
-    if len(tool_idxs) <= keep_recent_tools:
-        return conv
-    cutoff = tool_idxs[-keep_recent_tools]
+    cutoff = tool_idxs[-keep_recent_tools] if len(tool_idxs) > keep_recent_tools else max(1, len(conv) - 4)
     out: list[dict[str, Any]] = []
     for i, m in enumerate(conv):
+        if i == 0:
+            out.append(m)
+            continue
         if i < cutoff and m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 480 and not m["content"].startswith("[Compacted"):
             lines = m["content"].splitlines()
             head = "\n".join(lines[:3])[:200]
             tail = "\n".join(lines[-2:])[:120] if len(lines) > 5 else ""
             out.append({**m, "content": f"[Compacted: {len(m['content'])} chars]\n{head}" + (f"\n...\n{tail}" if tail else "")})
+        elif i < cutoff and m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            new_tcs: list[dict[str, Any]] = []
+            changed = False
+            for tc in m["tool_calls"]:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                raw_args = fn.get("arguments") if isinstance(fn, dict) else None
+                if isinstance(raw_args, str) and len(raw_args) > 900:
+                    try:
+                        parsed = json.loads(raw_args)
+                        if isinstance(parsed, dict) and "content" in parsed and len(str(parsed["content"])) > 500:
+                            parsed["content"] = f"[Compacted {len(str(parsed['content']))} chars]"
+                            new_tcs.append({**tc, "function": {**fn, "arguments": json.dumps(parsed, ensure_ascii=False)}})
+                            changed = True
+                            continue
+                    except Exception:
+                        pass
+                new_tcs.append(tc)
+            out.append({**m, "tool_calls": new_tcs} if changed else m)
         else:
             out.append(m)
     return out
 
 
-def _extract_fallback_tool_calls(text: str, step: int, allowed: set[str]) -> list[dict[str, Any]]:
-    """Parse `<tool_call>{...}</tool_call>` or fenced JSON tool calls when a model omits structured tool_calls."""
-    found: list[dict[str, Any]] = []
-    candidates = re.findall(r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>", text)
-    if not candidates:
-        candidates = re.findall(r"```(?:json)?\s*\n(\{[\s\S]*?\})\s*```", text)
-    for idx, raw in enumerate(candidates):
-        try:
-            obj = json.loads(raw)
-        except Exception:
+def _extract_balanced_json_objects(text: str) -> list[str]:
+    """Extract balanced `{...}` JSON objects safely (handles nested braces & strings)."""
+    objs: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] != "{":
+            i += 1
             continue
-        if isinstance(obj, dict) and obj.get("name") in allowed and isinstance(obj.get("arguments"), dict):
+        depth = 0
+        in_str = False
+        esc = False
+        start = i
+        j = i
+        while j < n:
+            ch = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        objs.append(text[start:j + 1])
+                        i = j + 1
+                        break
+            j += 1
+        else:
+            break
+        if depth != 0:
+            i += 1
+    return objs
+
+
+def _extract_fallback_tool_calls(text: str, step: int, allowed: set[str]) -> list[dict[str, Any]]:
+    """
+    Parse fallback tool calls emitted as text when a model omits structured `tool_calls`:
+      - `<tool_call>{...}</tool_call>` (balanced JSON, supports nested braces & Llama `parameters` alias)
+      - Qwen3 XML `<function=name><parameter=k>v</parameter></function>`
+      - Fenced ```json {...} ``` blocks
+    """
+    found: list[dict[str, Any]] = []
+
+    def _try_add_obj(obj: Any) -> None:
+        if not isinstance(obj, dict):
+            return
+        name = obj.get("name")
+        args = obj.get("arguments")
+        if args is None and isinstance(obj.get("parameters"), dict):
+            args = obj["parameters"]
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                return
+        if name in allowed and isinstance(args, dict):
             found.append({
-                "id": f"fb_{step}_{idx}",
+                "id": f"fb_{step}_{len(found)}",
                 "type": "function",
-                "function": {"name": obj["name"], "arguments": json.dumps(obj["arguments"], ensure_ascii=False)},
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
             })
+
+    def _coerce_xml_val(key: str, raw_val: str) -> Any:
+        val = raw_val.strip("\n")
+        if key in {"start_line", "end_line", "max_files", "timeout"} and val.strip().isdigit():
+            return int(val.strip())
+        if key in {"staged", "recursive"} and val.strip().lower() in ("true", "false"):
+            return val.strip().lower() == "true"
+        return val
+
+    # 1) <tool_call>...</tool_call> (may contain JSON or Qwen3 <function=...> XML)
+    tc_blocks = re.findall(r"<tool_call>([\s\S]*?)</tool_call>", text)
+    for blk in tc_blocks:
+        fn_m = re.search(r"<function=([A-Za-z0-9_]+)>([\s\S]*?)</function>", blk)
+        if fn_m and fn_m.group(1) in allowed:
+            args_dict: dict[str, Any] = {}
+            for pm in re.finditer(r"<parameter=([A-Za-z0-9_]+)>([\s\S]*?)</parameter>", fn_m.group(2)):
+                args_dict[pm.group(1)] = _coerce_xml_val(pm.group(1), pm.group(2))
+            _try_add_obj({"name": fn_m.group(1), "arguments": args_dict})
+            continue
+        for raw in _extract_balanced_json_objects(blk):
+            try:
+                _try_add_obj(json.loads(raw))
+            except Exception:
+                continue
+
+    # 2) Bare Qwen3 XML outside <tool_call>
+    if not found:
+        for fn_m in re.finditer(r"<function=([A-Za-z0-9_]+)>([\s\S]*?)</function>", text):
+            if fn_m.group(1) in allowed:
+                args_dict = {
+                    pm.group(1): _coerce_xml_val(pm.group(1), pm.group(2))
+                    for pm in re.finditer(r"<parameter=([A-Za-z0-9_]+)>([\s\S]*?)</parameter>", fn_m.group(2))
+                }
+                _try_add_obj({"name": fn_m.group(1), "arguments": args_dict})
+
+    # 3) Fenced ```json ... ``` blocks
+    if not found:
+        for fence in re.findall(r"```(?:json)?\s*\n([\s\S]*?)```", text):
+            for raw in _extract_balanced_json_objects(fence):
+                try:
+                    _try_add_obj(json.loads(raw))
+                except Exception:
+                    continue
+
+    # 4) Bare JSON tool-call objects (e.g. Llama / Mistral / Qwen raw JSON lines)
+    if not found:
+        for raw in _extract_balanced_json_objects(text):
+            try:
+                _try_add_obj(json.loads(raw))
+            except Exception:
+                continue
+
     return found
 
 
-def get_model_sampling_params(model_id: str) -> dict[str, Any]:
-    """Load per-model recommended sampling defaults from models_registry.json."""
+def probe_live_ctx_limit(base_url: str, fallback: int) -> int:
+    """Query running llama-server `/props` for true live `n_ctx` so VRAM-capped sessions never overflow."""
+    root = base_url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+    try:
+        with urllib.request.urlopen(f"{root}/props", timeout=1.5) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
+            n_ctx = int((data.get("default_generation_settings") or {}).get("n_ctx") or data.get("n_ctx") or 0)
+            if 2048 <= n_ctx <= 262144:
+                return n_ctx
+    except Exception:
+        pass
+    return fallback
+
+
+class SessionStore:
+    """Lightweight JSONL conversation session store under ~/.picocode/sessions/."""
+
+    def __init__(self, base_dir: pathlib.Path | None = None) -> None:
+        self.base_dir = base_dir or (pathlib.Path.home() / ".picocode" / "sessions")
+
+    def _project_dir(self, ws_root: pathlib.Path) -> pathlib.Path:
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", ws_root.name).strip("_")[:40] or "workspace"
+        return self.base_dir / slug
+
+    def save(self, ws_root: pathlib.Path, session_id: str, model: str, conv: list[dict[str, Any]]) -> pathlib.Path:
+        pdir = self._project_dir(ws_root)
+        pdir.mkdir(parents=True, exist_ok=True)
+        fp = pdir / f"{session_id}.jsonl"
+        tmp = pdir / f".{session_id}.tmp"
+        header = {
+            "type": "meta",
+            "session_id": session_id,
+            "workspace": str(ws_root),
+            "model": model,
+            "updated_at": time.time(),
+            "turns": sum(1 for m in conv if m.get("role") == "user"),
+        }
+        lines = [json.dumps(header, ensure_ascii=False)]
+        for msg in conv:
+            lines.append(json.dumps({"type": "msg", "msg": msg}, ensure_ascii=False))
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, fp)
+        return fp
+
+    def list_sessions(self, ws_root: pathlib.Path, limit: int = 12) -> list[dict[str, Any]]:
+        pdir = self._project_dir(ws_root)
+        if not pdir.is_dir():
+            return []
+        items: list[dict[str, Any]] = []
+        for fp in sorted(pdir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]:
+            try:
+                first = fp.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+                meta = json.loads(first)
+                if isinstance(meta, dict):
+                    items.append({
+                        "session_id": meta.get("session_id") or fp.stem,
+                        "model": meta.get("model") or "",
+                        "turns": int(meta.get("turns") or 0),
+                        "updated_at": float(meta.get("updated_at") or fp.stat().st_mtime),
+                        "path": str(fp),
+                    })
+            except Exception:
+                continue
+        return items
+
+    def load(self, ws_root: pathlib.Path, session_id: str | None = None) -> tuple[str, list[dict[str, Any]]] | None:
+        items = self.list_sessions(ws_root, limit=30)
+        if not items:
+            return None
+        target = None
+        if not session_id:
+            target = items[0]
+        else:
+            for it in items:
+                if it["session_id"] == session_id or it["session_id"].startswith(session_id):
+                    target = it
+                    break
+        if not target:
+            return None
+        msgs: list[dict[str, Any]] = []
+        for ln in pathlib.Path(target["path"]).read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                obj = json.loads(ln)
+                if obj.get("type") == "msg" and isinstance(obj.get("msg"), dict):
+                    msgs.append(obj["msg"])
+            except Exception:
+                continue
+        return (target["session_id"], msgs) if msgs else None
+
+
+def get_model_sampling_params(model_id: str, *, base_url: str = "http://127.0.0.1:8080/v1") -> dict[str, Any]:
+    """Load per-model recommended sampling defaults from models_registry.json (gating llama.cpp-only fields)."""
     reg_path = REPO_ROOT / "configs" / "models_registry.json"
     defaults: dict[str, Any] = {}
     try:
@@ -733,11 +1072,12 @@ def get_model_sampling_params(model_id: str) -> dict[str, Any]:
     params: dict[str, Any] = {
         "temperature": float(defaults.get("agent_temp", defaults.get("temp", 0.3))),
         "top_p": float(defaults.get("top_p", 0.9)),
-        "min_p": float(defaults.get("min_p", 0.05)),
-        "cache_prompt": True,
     }
-    if "inkling" in (model_id or "").lower():
-        params["reasoning_budget"] = int(defaults.get("reasoning_budget", 1536))
+    if _is_local_url(base_url):
+        params["min_p"] = float(defaults.get("min_p", 0.05))
+        params["cache_prompt"] = True
+        if "inkling" in (model_id or "").lower():
+            params["reasoning_budget"] = int(defaults.get("reasoning_budget", 1536))
     return params
 
 
@@ -791,6 +1131,7 @@ def run_agent_turn(
     ctx_limit: int = 32768,
     quiet: bool = False,
     ui: TerminalUI | None = None,
+    veliq: VeliqBridge | None = None,
 ) -> dict[str, Any]:
     """Run one complete multi-step tool-calling turn with Claude-Code-style live UI."""
     url = base_url.rstrip("/") + ("/chat/completions" if base_url.rstrip("/").endswith("/v1") else "/v1/chat/completions")
@@ -806,18 +1147,38 @@ def run_agent_turn(
     has_final_answer = False
     compact_budget = (ctx_limit <= 16384) or ("inkling" in (model or "").lower())
 
+    if veliq is not None:
+        veliq.set_status("working", f"Thinking ({model})")
+
     def _confirm_cmd(cmd: str) -> bool:
         nonlocal session_auto_approve
         if session_auto_approve:
             return True
-        if ui is not None:
-            choice = ui.confirm_command(cmd)
-            if choice == "a":
-                session_auto_approve = True
-                ui.print_ok("Safe shell commands will be auto-approved for this session.")
-                return True
-            return choice == "y"
-        return False
+        if veliq is not None:
+            veliq.set_status("needs_approval", f"run_command: {cmd[:56]}")
+        # Headless / non-interactive mode: delegate approval to VELIQ Dock & Phone Companion if running
+        if ui is None or not sys.stdin.isatty():
+            if veliq is not None and veliq.is_available():
+                res = veliq.request_approval(
+                    title="PicoCode: Run Shell Command",
+                    command=cmd,
+                    tool_name="run_command",
+                    timeout_secs=90,
+                )
+                if res is not None:
+                    veliq.set_status("working", f"Approved: {cmd[:48]}" if res else "Denied by user")
+                    return res
+            return False
+        choice = ui.confirm_command(cmd)
+        if choice == "a":
+            session_auto_approve = True
+            ui.print_ok("Safe shell commands will be auto-approved for this session.")
+            if veliq is not None:
+                veliq.set_status("working", f"Running: {cmd[:48]}")
+            return True
+        if veliq is not None:
+            veliq.set_status("working", f"Running: {cmd[:48]}" if choice == "y" else "Command skipped")
+        return choice == "y"
 
     try:
         for step in range(1, max_steps + 2):
@@ -826,14 +1187,16 @@ def run_agent_turn(
             if force_final:
                 if has_final_answer:
                     break
-                conv.append({
+                req_messages = list(conv) + [{
                     "role": "user",
                     "content": (
                         "Inspection steps complete. Do not call any more tools; write a clear, concrete, "
                         "file-and-line-cited final answer in the user's language based strictly on the files you read."
                     ),
-                })
-            sampling = get_model_sampling_params(model)
+                }]
+            else:
+                req_messages = conv
+            sampling = get_model_sampling_params(model, base_url=base_url)
             # Keep intermediate tool-selection thinking crisp on Inkling so reviews stay fast
             if "reasoning_budget" in sampling:
                 if not force_final and step < max_steps:
@@ -842,7 +1205,7 @@ def run_agent_turn(
                     sampling["reasoning_budget"] = min(int(sampling["reasoning_budget"]), 768)
             payload: dict[str, Any] = {
                 "model": model,
-                "messages": conv,
+                "messages": req_messages,
                 # Always keep `tools` identical so llama-server's Jinja prefix stays 100% KV-cached (never wipe 10K ctx!)
                 "tools": tools_spec,
                 "tool_choice": "none" if force_final else "auto",
@@ -856,6 +1219,7 @@ def run_agent_turn(
             )
             step_text: list[str] = []
             tc_map: dict[int, dict[str, Any]] = {}
+            tc_id_to_idx: dict[str, int] = {}
             step_t0 = time.perf_counter()
             step_err: str | None = None
 
@@ -902,13 +1266,22 @@ def run_agent_turn(
                                     sys.stdout.write(c_txt)
                                     sys.stdout.flush()
                         for tc in delta.get("tool_calls") or []:
-                            idx = int(tc.get("index", 0))
+                            if "index" in tc and tc["index"] is not None:
+                                idx = int(tc["index"])
+                            elif tc.get("id") and tc["id"] in tc_id_to_idx:
+                                idx = tc_id_to_idx[tc["id"]]
+                            elif tc.get("id"):
+                                idx = len(tc_map)
+                                tc_id_to_idx[tc["id"]] = idx
+                            else:
+                                idx = max(tc_map.keys(), default=0)
                             ent = tc_map.setdefault(
                                 idx,
                                 {"id": tc.get("id") or f"call_{step}_{idx}", "type": "function", "function": {"name": "", "arguments": ""}},
                             )
                             if tc.get("id"):
                                 ent["id"] = tc["id"]
+                                tc_id_to_idx[tc["id"]] = idx
                             fn = tc.get("function") or {}
                             if fn.get("name"):
                                 ent["function"]["name"] += fn["name"]
@@ -917,6 +1290,13 @@ def run_agent_turn(
                             if live is not None and not step_text:
                                 fn_disp = ent["function"]["name"] or "tool"
                                 live.update(ui.render_spinner(f"Preparing tool: {fn_disp}..."))
+            except urllib.error.HTTPError as exc:
+                body = ""
+                try:
+                    body = exc.read().decode("utf-8", errors="replace").strip()[:240]
+                except Exception:
+                    pass
+                step_err = f"HTTP {exc.code} {exc.reason}" + (f": {body}" if body else "")
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 step_err = f"Server connection/HTTP error: {exc}"
             finally:
@@ -930,6 +1310,8 @@ def run_agent_turn(
                     print()
 
             if step_err:
+                if veliq is not None:
+                    veliq.set_status("error", step_err[:80])
                 if ui is not None and not quiet:
                     ui.print_error(step_err)
                 break
@@ -982,12 +1364,15 @@ def run_agent_turn(
                         res_txt, chg = f"ERROR: Repeated identical call to '{fn_name}' 3 times. Try another approach or finish.", None
                     else:
                         tools_called.append(fn_name)
+                        if veliq is not None:
+                            arg_hint = str(parsed.get("path") or parsed.get("command") or parsed.get("query") or "")[:48]
+                            veliq.set_status("working", f"{fn_name}({arg_hint})" if arg_hint else fn_name)
                         if ui is not None and not quiet:
                             ui.print_tool_start(fn_name, parsed)
                         res_txt, chg = execute_cli_tool(
                             ws, fn_name, parsed,
                             auto_approve=session_auto_approve,
-                            confirm_fn=_confirm_cmd if ui is not None else None,
+                            confirm_fn=_confirm_cmd if (ui is not None or veliq is not None) else None,
                             compact_budget=compact_budget,
                         )
                         if per_call_cap and fn_name in READONLY_TOOLS and len(res_txt) > per_call_cap:
@@ -1024,6 +1409,8 @@ def run_agent_turn(
         ws.turn_history.append(turn_undos)
 
     elapsed = max(0.05, time.perf_counter() - t_start)
+    if veliq is not None:
+        veliq.set_status("idle" if cancelled else "done", f"{len(tools_called)} tools · {len(turn_undos)} edits · {elapsed:.1f}s")
     if ui is not None and not quiet and not cancelled:
         ui.print_turn_footer(
             elapsed=elapsed,
@@ -1114,6 +1501,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plan", action="store_true", help="Start in read-only planning mode.")
     p.add_argument("--yes", "-y", action="store_true", help="Auto-approve safe shell commands.")
     p.add_argument("--trust", action="store_true", help="Trust target workspace folder without interactive prompt.")
+    p.add_argument("--resume", nargs="?", const="latest", default=None, help="Resume last saved session (or specify session ID prefix).")
     p.add_argument("--max-steps", type=int, default=16, help="Maximum tool-calling steps per turn (default: 16).")
     p.add_argument("--no-auto-start", action="store_true", help="Do not auto-start local llama-server if unreachable.")
     return p
@@ -1433,6 +1821,9 @@ def main(argv: list[str] | None = None) -> int:
     active_model = resolve_model_alias(args.model)
     ctx_limit = resolve_model_ctx_limit(active_model)
     port = _extract_port(args.url)
+    session_store = SessionStore()
+    session_id = f"pc_{uuid.uuid4().hex[:8]}"
+    veliq = VeliqBridge(provider="picocode", workspace_path=str(ws.root), session_id=session_id)
 
     ok, _ = server_is_healthy(args.url)
     if not ok and not args.no_auto_start:
@@ -1448,7 +1839,18 @@ def main(argv: list[str] | None = None) -> int:
         ui.print_error(f"Could not connect to PicoCode server ({args.url}). Start it first with `picocode.cmd --model {active_model}`.")
         return 1
 
+    # Sync real live `n_ctx` from running llama-server `/props` (prevents 8K VRAM-cap overflow & unlocks 32K/64K!)
+    ctx_limit = probe_live_ctx_limit(args.url, ctx_limit)
+
     conv: list[dict[str, Any]] = [{"role": "system", "content": _build_system_prompt(ws, plan_only, pinned_files, trusted=trust_store.is_trusted(ws.root))}]
+    if args.resume:
+        loaded = session_store.load(ws.root, None if args.resume == "latest" else args.resume)
+        if loaded:
+            session_id, loaded_msgs = loaded
+            conv = loaded_msgs
+            ui.print_ok(f"Resumed session {session_id} ({len(conv) - 1} messages)")
+        else:
+            ui.print_warn("No saved session found for this project; starting fresh.")
 
     def _show_welcome() -> None:
         gb, gc = get_git_summary(ws)
@@ -1471,8 +1873,12 @@ def main(argv: list[str] | None = None) -> int:
             conv.append({"role": "user", "content": args.prompt + at_ctx})
             run_agent_turn(
                 args.url, active_model, ws, conv,
-                plan_only=plan_only, auto_approve=auto_approve, max_steps=args.max_steps, ctx_limit=ctx_limit, ui=ui,
+                plan_only=plan_only, auto_approve=auto_approve, max_steps=args.max_steps, ctx_limit=ctx_limit, ui=ui, veliq=veliq,
             )
+            try:
+                session_store.save(ws.root, session_id, active_model, conv)
+            except Exception:
+                pass
             return 0
 
         _show_welcome()
@@ -1549,10 +1955,35 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             if user_in == "/files" or user_in.startswith("/files "):
                 sub = user_in[6:].strip().replace("\\", "/").strip("/")
-                all_f = ws.walk_files(max_depth=4, max_items=300)
-                if sub:
-                    all_f = [(r, s) for r, s in all_f if r == sub or r.startswith(sub + "/")]
+                all_f = ws.walk_files(max_depth=5, max_items=500, subdir=sub)
                 ui.print_files_table(all_f, pinned_files, subdir=sub)
+                continue
+            if user_in == "/sessions":
+                items = session_store.list_sessions(ws.root)
+                if not items:
+                    ui.print_info("No saved sessions for this workspace yet.")
+                else:
+                    lines = [
+                        f"  {it['session_id']}  ·  {it['turns']} turns  ·  {it['model']}"
+                        for it in items
+                    ]
+                    ui.print_ok("Saved sessions (use `/resume <id>`):\n" + "\n".join(lines))
+                continue
+            if user_in == "/resume" or user_in.startswith("/resume "):
+                sid_arg = user_in[7:].strip() or None
+                loaded = session_store.load(ws.root, sid_arg)
+                if loaded:
+                    session_id, loaded_msgs = loaded
+                    conv = loaded_msgs
+                    ui.print_ok(f"Resumed session {session_id} ({len(conv) - 1} messages)")
+                else:
+                    ui.print_warn("Session not found.")
+                continue
+            if user_in == "/compact":
+                before = estimate_tokens(conv)
+                conv[:] = compact_messages(conv, ctx_limit=ctx_limit, high_water_ratio=0.01)
+                after = estimate_tokens(conv)
+                ui.print_ok(f"Compacted context: ~{before} → ~{after} tokens")
                 continue
             if user_in == "/add" or user_in.startswith("/add "):
                 rel = user_in[4:].strip()
@@ -1670,10 +2101,15 @@ def main(argv: list[str] | None = None) -> int:
             conv.append({"role": "user", "content": user_in + at_ctx})
             res = run_agent_turn(
                 args.url, active_model, ws, conv,
-                plan_only=plan_only, auto_approve=auto_approve, max_steps=args.max_steps, ctx_limit=ctx_limit, ui=ui,
+                plan_only=plan_only, auto_approve=auto_approve, max_steps=args.max_steps, ctx_limit=ctx_limit, ui=ui, veliq=veliq,
             )
             auto_approve = bool(res.get("auto_approve", auto_approve))
+            try:
+                session_store.save(ws.root, session_id, active_model, conv)
+            except Exception:
+                pass
     finally:
+        veliq.set_status("idle", "Session closed", blocking=True)
         if spawned_proc is not None and spawned_proc.poll() is None:
             _stop_server_on_port(spawned_proc, port)
     return 0

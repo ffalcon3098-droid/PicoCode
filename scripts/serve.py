@@ -163,6 +163,7 @@ def build_server_command(
     use_vision: bool = True,
     n_gpu_layers: int | None = None,
     reasoning_budget: int | None = None,
+    fast_start: bool = False,
     allow_missing_files: bool = False,
 ) -> tuple[list[str], dict[str, Any]]:
     """
@@ -289,6 +290,9 @@ def build_server_command(
         "--jinja",
         "--metrics",
     ]
+    if fast_start:
+        # Use OS mmap + skip warmup for faster cold start without disabling CPU weight repacking
+        cmd += ["--no-warmup", "-lm", "mmap"]
     # KV-shift cache reuse helps pure attention models (skip on hybrid SWA/ShortConv looped arch)
     if arch != "moe_looped":
         cmd += ["--cache-reuse", "256"]
@@ -344,7 +348,7 @@ def build_server_command(
     ram_gib = float(hw.get("ram_total_gib") or 0.0)
     ram_avail = hw.get("ram_avail_gib")
     has_ram_headroom = (ram_avail is None) or (float(ram_avail) >= 18.5)
-    if arch == "moe" and (moe_n_cpu is not None or moe_cpu_offload or moe_override) and ram_gib >= 28.0 and has_ram_headroom:
+    if not fast_start and arch == "moe" and (moe_n_cpu is not None or moe_cpu_offload or moe_override) and ram_gib >= 28.0 and has_ram_headroom:
         cmd += ["--load-mode", "none"]
 
     eff_rb = reasoning_budget if reasoning_budget is not None else defaults.get("reasoning_budget")
@@ -386,7 +390,8 @@ def build_server_command(
         "flash_attn": fa_mode,
         "kv_cache": kv_type,
         "spec_type": spec_active,
-        "cache_reuse": 256,
+        "cache_reuse": 256 if arch != "moe_looped" else 0,
+        "fast_start": fast_start,
         "draft_model": draft_active,
         "mmproj_model": vision_active,
         "api_base": f"http://{host}:{port}/v1",
@@ -540,6 +545,7 @@ def main() -> int:
     parser.add_argument("--no-ngram", action="store_true", help="Disable zero-VRAM lossless ngram-mod speculative decoding")
     parser.add_argument("--no-vision", action="store_true", help="Disable mmproj vision projector")
     parser.add_argument("--reasoning-budget", type=int, default=None, help="Cap <think> tokens (-1=unlimited, 0=off, e.g. 512)")
+    parser.add_argument("--fast-start", action="store_true", help="Minimize cold-start ramp-up (--no-warmup + OS mmap)")
     parser.add_argument("--bench", action="store_true", help="Run a live coding benchmark and exit")
     parser.add_argument("--max-tokens", type=int, default=192, help="Max tokens for --bench")
     parser.add_argument("--dry-run", action="store_true", help="Print hardware plan & command without starting")
@@ -570,6 +576,7 @@ def main() -> int:
             use_vision=not args.no_vision,
             n_gpu_layers=args.ngl,
             reasoning_budget=args.reasoning_budget,
+            fast_start=args.fast_start,
             allow_missing_files=args.dry_run,
         )
     except FileNotFoundError as exc:
